@@ -7,7 +7,7 @@ class ModbusController:
     """Класс для управления Arduino контроллерами по Modbus RTU"""
 
     def __init__(self, port: str = '/dev/ttyUSB0', baudrate: int = 9600,
-                 slave_ids: List[int] = None, timeout: float = 2.0):
+                 slave_ids: List[int] = None, timeout: float = 1.0):
         self.port = port
         self.baudrate = baudrate
         self.slave_ids = slave_ids or list(range(1, 67))
@@ -77,20 +77,19 @@ class ModbusController:
             return False
 
         try:
-            # Преобразование угла в значение для регистра (0-1000)
-            value = int(angle * 10)  # 0.1° разрешение
+
+            value = int(angle * 10)
 
             # Сброс буферов
             self.ser.reset_input_buffer()
             self.ser.reset_output_buffer()
-            time.sleep(0.05)
-
+            time.sleep(0.02)
             # Отправка команды
             write_request = self.create_write_request(slave_id, 0, value)
             self.ser.write(write_request)
 
             # Чтение ответа
-            time.sleep(0.05)
+            time.sleep(0.02)
             write_response = self.ser.read(8)
 
             if len(write_response) == 8:
@@ -118,62 +117,35 @@ class ModbusController:
             # Сброс буферов
             self.ser.reset_input_buffer()
             self.ser.reset_output_buffer()
-            time.sleep(0.05)
+            time.sleep(0.02)
 
             # Чтение регистров
-            read_request = self.create_read_request(slave_id, 0, 2)
+            read_request = self.create_read_request(
+                slave_id, 0, 1)  # Читаем только 1 регистр
             self.ser.write(read_request)
 
-            time.sleep(0.05)
-            read_response = self.ser.read(9)
+            time.sleep(0.02)
+            read_response = self.ser.read(7)  # Ожидаем 7 байт для 1 регистра
 
-            if len(read_response) == 9:
-                received_crc = (read_response[8] << 8) | read_response[7]
-                calculated_crc = self.calculate_crc(read_response[:7])
+            if len(read_response) >= 5:
+                # Проверяем минимальную длину ответа
+                if len(read_response) == 7:
+                    received_crc = (read_response[6] << 8) | read_response[5]
+                    calculated_crc = self.calculate_crc(read_response[:5])
 
-                if received_crc == calculated_crc:
-                    real_angle = (read_response[3] << 8) | read_response[4]
-                    return real_angle / 10.0
+                    if received_crc == calculated_crc:
+                        real_angle = (read_response[3] << 8) | read_response[4]
+                        return real_angle / 10.0
+                    else:
+                        print(f"Slave {slave_id}: CRC error on read")
                 else:
-                    print(f"Slave {slave_id}: CRC error on read")
+                    print(
+                        f"Slave {slave_id}: Invalid read response length: {len(read_response)}")
             else:
-                print(f"Slave {slave_id}: Invalid read response length")
+                print(f"Slave {slave_id}: No response or incomplete response")
 
             return None
 
         except Exception as e:
             print(f"Slave {slave_id} read error: {e}")
             return None
-
-    def update_all_pistons(self, angles: List[float]) -> List[Optional[float]]:
-        """
-        Обновление всех поршней и чтение реальных углов
-
-        Parameters:
-        angles - список углов для каждого поршня (длина должна быть 66)
-
-        Returns:
-        Список реальных углов для каждого поршня
-        """
-        real_angles = [None] * len(self.slave_ids)
-
-        for i, slave_id in enumerate(self.slave_ids):
-            if i < len(angles):
-                try:
-                    # Отправка заданного угла
-                    success = self.send_angle_to_piston(slave_id, angles[i])
-
-                    if success:
-                        # Чтение реального угла
-                        real_angle = self.read_piston_angle(slave_id)
-                        real_angles[i] = real_angle
-                    else:
-                        print(f"Failed to send angle to slave {slave_id}")
-
-                except Exception as e:
-                    print(f"Error updating slave {slave_id}: {e}")
-
-                # Уменьшенная задержка между устройствами для скорости
-                time.sleep(0.02)
-
-        return real_angles

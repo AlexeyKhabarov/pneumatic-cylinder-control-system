@@ -3,8 +3,10 @@ import numpy as np
 from PyQt5.QtWidgets import (QApplication, QWidget, QLabel,
                              QLineEdit, QPushButton, QVBoxLayout,
                              QHBoxLayout, QWidget, QMessageBox,
-                             QTabWidget, QGroupBox, QProgressBar)
-from PyQt5.QtCore import QTimer, Qt
+                             QTabWidget, QGroupBox, QProgressBar,
+                             QGridLayout, QFrame)
+from PyQt5.QtCore import QTimer, Qt, QThread, pyqtSignal
+from PyQt5.QtGui import QColor, QPalette
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
@@ -14,59 +16,74 @@ from piston_controller import PistonController
 from modbus_controller import ModbusController
 
 
-class RealTimePlotWidget(QWidget):
-    """Виджет для отображения реального времени"""
+class StatusCheckThread(QThread):
+    """Поток для проверки статуса устройств"""
+    status_updated = pyqtSignal(list)
+    progress_updated = pyqtSignal(int, int)
+    finished_checking = pyqtSignal()
+
+    def __init__(self, modbus_controller, devices_to_check=None):
+        super().__init__()
+        self.modbus_controller = modbus_controller
+        self.devices_to_check = devices_to_check or list(range(1, 67))
+        self.is_running = True
+
+    def run(self):
+        """Основной метод потока"""
+        status_list = []
+        total_devices = len(self.devices_to_check)
+
+        for i, slave_id in enumerate(self.devices_to_check):
+            if not self.is_running:
+                break
+
+            self.progress_updated.emit(i + 1, total_devices)
+
+            # Проверяем устройство
+            try:
+                real_angle = self.modbus_controller.read_piston_angle(slave_id)
+
+                if real_angle is not None:
+                    status_info = {
+                        'connected': True,
+                        'error': False,
+                        'real_angle': real_angle
+                    }
+                else:
+                    status_info = {
+                        'connected': False,
+                        'error': True,
+                        'real_angle': None
+                    }
+            except Exception as e:
+                print(f"Error checking device {slave_id}: {e}")
+                status_info = {
+                    'connected': False,
+                    'error': True,
+                    'real_angle': None
+                }
+
+            status_list.append(status_info)
+
+            # Небольшая задержка для стабильности
+            self.msleep(50)
+
+        # Отправляем результаты
+        self.status_updated.emit(status_list)
+        self.finished_checking.emit()
+        self.progress_updated.emit(total_devices, total_devices)
+
+    def stop(self):
+        """Остановка потока"""
+        self.is_running = False
+
+
+class CombinedPlotWidget(QWidget):
+    """Виджет для совмещенного отображения заданных и реальных углов"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.figure = Figure(figsize=(8, 6), dpi=100)
-        self.canvas = FigureCanvas(self.figure)
-        self.ax1 = self.figure.add_subplot(211)  # График заданных углов
-        self.ax2 = self.figure.add_subplot(212)  # График реальных углов
-
-        self.setup_ui()
-
-    def setup_ui(self):
-        layout = QVBoxLayout()
-        layout.addWidget(self.canvas)
-        self.setLayout(layout)
-
-    def update_plots(self, set_angles, real_angles, time_data=None):
-        """Обновление графиков"""
-        self.ax1.clear()
-        self.ax2.clear()
-
-        piston_numbers = list(range(1, len(set_angles) + 1))
-
-        # График заданных углов
-        self.ax1.plot(piston_numbers, set_angles, 'b-',
-                      linewidth=2, label='Заданные углы')
-        self.ax1.set_title('Заданные углы поршней')
-        self.ax1.set_xlabel('Номер поршня')
-        self.ax1.set_ylabel('Угол (град)')
-        self.ax1.grid(True, alpha=0.3)
-        self.ax1.legend()
-
-        # График реальных углов
-        if real_angles and any(real_angles):
-            self.ax2.plot(piston_numbers, real_angles, 'r-',
-                          linewidth=2, label='Реальные углы')
-            self.ax2.set_title('Реальные углы поршней')
-            self.ax2.set_xlabel('Номер поршня')
-            self.ax2.set_ylabel('Угол (град)')
-            self.ax2.grid(True, alpha=0.3)
-            self.ax2.legend()
-
-        self.figure.tight_layout()
-        self.canvas.draw()
-
-
-class WavePlotWidget(QWidget):
-    """Виджет для отображения волнового алгоритма"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.figure = Figure(figsize=(8, 6), dpi=100)
+        self.figure = Figure(figsize=(10, 6), dpi=100)
         self.canvas = FigureCanvas(self.figure)
         self.ax = self.figure.add_subplot(111)
 
@@ -77,48 +94,150 @@ class WavePlotWidget(QWidget):
         layout.addWidget(self.canvas)
         self.setLayout(layout)
 
-    def update_wave_plot(self, piston_controller, num_pistons=5):
-        """Обновление графика волнового алгоритма"""
+    def update_plot(self, set_angles, real_angles):
+        """Обновление совмещенного графика"""
         self.ax.clear()
 
-        # Определяем временной диапазон
-        max_time = 0
-        for i in range(1, num_pistons + 1):
-            t_start, t_end = piston_controller.get_piston_active_time(i)
-            max_time = max(max_time, t_end)
+        piston_numbers = list(range(1, len(set_angles) + 1))
 
-        max_time += 1.0
-        t_values = np.linspace(0, max_time, 1000)
+        # Совмещенный график
+        line1 = self.ax.plot(piston_numbers, set_angles, 'b-',
+                             linewidth=2, label='Заданные углы', marker='o')
 
-        # Цвета для разных поршней
-        colors = plt.cm.viridis(np.linspace(0, 1, num_pistons))
+        valid_real_angles = []
+        valid_pistons = []
+        for i, angle in enumerate(real_angles):
+            if angle is not None:
+                valid_real_angles.append(angle)
+                valid_pistons.append(i + 1)
 
-        # Строим графики для каждого поршня
-        for i in range(1, num_pistons + 1):
-            angles = [piston_controller.compute_piston_angle(
-                i, t) for t in t_values]
-            self.ax.plot(t_values, angles,
-                         label=f'Поршень {i}',
-                         color=colors[i-1],
-                         linewidth=2)
+        if valid_real_angles:
+            line2 = self.ax.plot(valid_pistons, valid_real_angles, 'r--',
+                                 linewidth=2, label='Реальные углы', marker='x')
 
-            # Показываем время начала и окончания активности
-            t_start, t_end = piston_controller.get_piston_active_time(i)
-            self.ax.axvline(
-                x=t_start, color=colors[i-1], linestyle='--', alpha=0.5)
-            self.ax.axvline(
-                x=t_end, color=colors[i-1], linestyle='--', alpha=0.5)
-
-        self.ax.set_title('Углы отклонения поршней (волновой алгоритм)')
-        self.ax.set_xlabel('Время, с')
-        self.ax.set_ylabel('Угол, град')
+        self.ax.set_title('Заданные и реальные углы поршней')
+        self.ax.set_xlabel('Номер поршня')
+        self.ax.set_ylabel('Угол (град)')
         self.ax.grid(True, alpha=0.3)
-        self.ax.legend(loc='upper right')
+        self.ax.legend()
+        self.ax.set_ylim(-60, 60)
 
-        # Правильные пределы для верхней полуволны
-        self.ax.set_ylim(-piston_controller.A * 0.1, piston_controller.A * 1.1)
-
+        self.figure.tight_layout()
         self.canvas.draw()
+
+
+class StatusWidget(QWidget):
+    """Виджет для отображения статуса всех устройств"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.status_labels = []
+        self.setup_ui()
+
+    def setup_ui(self):
+        layout = QVBoxLayout()
+
+        self.info_label = QLabel(
+            "Статус устройств: нажмите 'Проверить статус' для обновления")
+        self.info_label.setAlignment(Qt.AlignCenter)
+        self.info_label.setStyleSheet("font-weight: bold; padding: 10px;")
+        layout.addWidget(self.info_label)
+
+        grid_layout = QGridLayout()
+        grid_layout.setSpacing(5)
+
+        for i in range(66):
+            row = i // 11
+            col = i % 11
+
+            status_frame = QFrame()
+            status_frame.setFrameStyle(QFrame.Box)
+            status_frame.setFixedSize(60, 60)
+
+            device_label = QLabel(f"{i+1}")
+            device_label.setAlignment(Qt.AlignCenter)
+            device_label.setStyleSheet("font-weight: bold; font-size: 12px;")
+
+            status_label = QLabel("?")
+            status_label.setAlignment(Qt.AlignCenter)
+            status_label.setStyleSheet("font-size: 10px; color: gray;")
+
+            frame_layout = QVBoxLayout()
+            frame_layout.addWidget(device_label)
+            frame_layout.addWidget(status_label)
+            status_frame.setLayout(frame_layout)
+
+            status_frame.setStyleSheet(
+                "background-color: lightgray; border: 2px solid gray;")
+
+            grid_layout.addWidget(status_frame, row, col)
+            self.status_labels.append({
+                'frame': status_frame,
+                'status_label': status_label
+            })
+
+        layout.addLayout(grid_layout)
+
+        legend_layout = QHBoxLayout()
+        legend_layout.addStretch()
+
+        ready_legend = QLabel("● Готов")
+        ready_legend.setStyleSheet(
+            "color: green; font-weight: bold; padding: 5px;")
+
+        error_legend = QLabel("● Ошибка")
+        error_legend.setStyleSheet(
+            "color: red; font-weight: bold; padding: 5px;")
+
+        unknown_legend = QLabel("● Не отвечает")
+        unknown_legend.setStyleSheet(
+            "color: gray; font-weight: bold; padding: 5px;")
+
+        legend_layout.addWidget(ready_legend)
+        legend_layout.addWidget(error_legend)
+        legend_layout.addWidget(unknown_legend)
+        legend_layout.addStretch()
+
+        layout.addLayout(legend_layout)
+        self.setLayout(layout)
+
+    def update_statuses(self, status_list):
+        """Обновление статусов всех устройств"""
+        connected_count = 0
+        error_count = 0
+
+        for i, status_info in enumerate(status_list):
+            if i < len(self.status_labels):
+                label_data = self.status_labels[i]
+                device_id = i + 1
+
+                if status_info['connected']:
+                    connected_count += 1
+                    if status_info['error']:
+                        error_count += 1
+                        # Красный - ошибка
+                        color = "red"
+                        status_text = "Ошибка"
+                    else:
+                        # Зеленый - готов
+                        color = "green"
+                        status_text = "Готов"
+                else:
+                    # Серый - не отвечает
+                    color = "gray"
+                    status_text = "Нет связи"
+
+                if status_info['real_angle'] is not None:
+                    status_text += f"\n{status_info['real_angle']:.1f}°"
+
+                label_data['status_label'].setText(status_text)
+                label_data['frame'].setStyleSheet(
+                    f"background-color: {color}; border: 2px solid dark{color}; border-radius: 5px;"
+                )
+
+        self.info_label.setText(
+            f"Статус устройств: подключено {connected_count}/66, ошибок: {error_count}"
+        )
 
 
 class SignalGenerator(QWidget):
@@ -130,7 +249,12 @@ class SignalGenerator(QWidget):
         # Данные для графиков
         self.set_angles = [0] * 66
         self.real_angles = [0] * 66
+        self.device_statuses = [
+            {'connected': False, 'error': True, 'real_angle': None} for _ in range(66)]
         self.current_time = 0
+
+        # Поток для проверки статуса
+        self.status_thread = None
 
         self.initUI()
         self.setup_communication()
@@ -187,60 +311,70 @@ class SignalGenerator(QWidget):
         comm_layout.addWidget(self.baudrate_input)
         comm_layout.addWidget(self.connect_button)
 
+        # Группа статуса
+        status_group = QGroupBox("Проверка статуса")
+        status_layout = QVBoxLayout(status_group)
+
+        self.status_check_button = QPushButton('Проверить статус устройств')
+        self.status_check_button.clicked.connect(self.check_devices_status)
+        self.status_check_button.setEnabled(False)
+
+        self.status_progress = QProgressBar()
+        self.status_progress.setVisible(False)
+        self.status_progress_label = QLabel("")
+        self.status_progress_label.setVisible(False)
+
+        status_layout.addWidget(self.status_check_button)
+        status_layout.addWidget(self.status_progress)
+        status_layout.addWidget(self.status_progress_label)
+
         # Кнопки управления
         control_group = QGroupBox("Управление")
         control_layout = QVBoxLayout(control_group)
 
         self.start_button = QPushButton('Старт системы')
         self.start_button.clicked.connect(self.start_system)
+        self.start_button.setEnabled(False)
 
         self.stop_button = QPushButton('Стоп системы')
         self.stop_button.clicked.connect(self.stop_system)
+        self.stop_button.setEnabled(False)
 
-        # НОВАЯ КНОПКА - сброс в нулевое положение
         self.reset_button = QPushButton('Поршни в начальное положение')
         self.reset_button.clicked.connect(self.reset_pistons)
+        self.reset_button.setEnabled(False)
 
-        self.wave_plot_button = QPushButton('Обновить график волны')
-        self.wave_plot_button.clicked.connect(self.update_wave_plot)
-
-        # Прогресс-бар
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 66)
 
         control_layout.addWidget(self.start_button)
         control_layout.addWidget(self.stop_button)
-        control_layout.addWidget(self.reset_button)  # Добавляем новую кнопку
-        control_layout.addWidget(self.wave_plot_button)
+        control_layout.addWidget(self.reset_button)
         control_layout.addWidget(self.progress_bar)
 
-        # Добавляем группы в левый layout
         left_layout.addWidget(wave_group)
         left_layout.addWidget(comm_group)
+        left_layout.addWidget(status_group)
         left_layout.addWidget(control_group)
         left_layout.addStretch(1)
 
-        # Правая часть - вкладки с графиками
         right_widget = QTabWidget()
-        self.realtime_tab = RealTimePlotWidget()
-        self.wave_tab = WavePlotWidget()
+        self.plot_tab = CombinedPlotWidget()
+        self.status_tab = StatusWidget()
 
-        right_widget.addTab(self.realtime_tab, "Реальное время")
-        right_widget.addTab(self.wave_tab, "Волновой алгоритм")
+        right_widget.addTab(self.plot_tab, "Графики углов")
+        right_widget.addTab(self.status_tab, "Статус устройств")
 
-        # Добавляем левую и правую части в основной layout
         main_layout.addWidget(left_widget)
         main_layout.addWidget(right_widget)
 
-        # Устанавливаем соотношение растяжения
         main_layout.setStretchFactor(left_widget, 0)
         main_layout.setStretchFactor(right_widget, 1)
 
         self.setLayout(main_layout)
-        self.setWindowTitle('Управление поршнями - Волновой алгоритм с Modbus')
-        self.resize(1200, 800)
+        self.setWindowTitle('Управление пневмоприводами - Modbus система')
+        self.resize(1400, 800)
 
-        # Таймер для обновления данных
         self.update_timer = QTimer()
         self.update_timer.timeout.connect(self.update_system)
         self.update_timer.setInterval(100)  # 10 Hz
@@ -248,29 +382,141 @@ class SignalGenerator(QWidget):
     def setup_communication(self):
         """Настройка коммуникации"""
         self.system_running = False
+        self.is_connected = False
 
     def toggle_connection(self):
         """Подключение/отключение от устройств"""
-        if self.modbus_controller.ser and self.modbus_controller.ser.is_open:
-            self.modbus_controller.disconnect()
-            self.connect_button.setText('Подключиться')
+        if self.is_connected:
+            # Отключаемся
+            self.disconnect_devices()
         else:
-            port = self.port_input.text()
-            baudrate = int(self.baudrate_input.text())
-            self.modbus_controller.port = port
-            self.modbus_controller.baudrate = baudrate
+            # Подключаемся
+            self.connect_devices()
 
-            if self.modbus_controller.connect():
-                self.connect_button.setText('Отключиться')
-                QMessageBox.information(
-                    self, "Успех", "Подключение установлено")
-            else:
-                QMessageBox.warning(self, "Ошибка", "Не удалось подключиться")
+    def connect_devices(self):
+        """Подключение к устройствам"""
+        if self.status_thread and self.status_thread.isRunning():
+            QMessageBox.warning(
+                self, "Внимание", "Дождитесь завершения проверки статуса")
+            return
+
+        port = self.port_input.text()
+        baudrate = int(self.baudrate_input.text())
+        self.modbus_controller.port = port
+        self.modbus_controller.baudrate = baudrate
+
+        # Блокируем кнопку на время подключения
+        self.connect_button.setEnabled(False)
+        self.connect_button.setText('Подключение...')
+
+        if self.modbus_controller.connect():
+            self.is_connected = True
+            self.connect_button.setText('Отключиться')
+            self.status_check_button.setEnabled(True)
+            self.start_button.setEnabled(True)
+            self.stop_button.setEnabled(True)
+            self.reset_button.setEnabled(True)
+            QMessageBox.information(self, "Успех", "Подключение установлено")
+
+            # Автоматически запускаем проверку статуса после подключения
+            self.check_devices_status()
+        else:
+            QMessageBox.warning(self, "Ошибка", "Не удалось подключиться")
+            self.connect_button.setText('Подключиться')
+
+        self.connect_button.setEnabled(True)
+
+    def disconnect_devices(self):
+        """Отключение от устройств"""
+        # Останавливаем систему
+        self.stop_system()
+
+        # Останавливаем проверку статуса
+        if self.status_thread and self.status_thread.isRunning():
+            self.status_thread.stop()
+            self.status_thread.wait(1000)  # Ждем до 1 секунды для завершения
+
+        # Отключаем Modbus
+        self.modbus_controller.disconnect()
+        self.is_connected = False
+        self.connect_button.setText('Подключиться')
+        self.status_check_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.stop_button.setEnabled(False)
+        self.reset_button.setEnabled(False)
+
+        # Сбрасываем статусы
+        self.device_statuses = [
+            {'connected': False, 'error': True, 'real_angle': None} for _ in range(66)]
+        self.status_tab.update_statuses(self.device_statuses)
+
+    def check_devices_status(self):
+        """Запуск проверки статуса устройств в отдельном потоке"""
+        if not self.is_connected:
+            QMessageBox.warning(
+                self, "Ошибка", "Сначала подключитесь к устройствам")
+            return
+
+        if self.status_thread and self.status_thread.isRunning():
+            QMessageBox.warning(
+                self, "Внимание", "Проверка статуса уже выполняется")
+            return
+
+        # Блокируем кнопки на время проверки
+        self.status_check_button.setEnabled(False)
+        self.status_progress.setVisible(True)
+        self.status_progress_label.setVisible(True)
+        self.status_progress.setValue(0)
+        self.status_progress_label.setText("Начало проверки...")
+
+        # Создаем и запускаем поток
+        self.status_thread = StatusCheckThread(self.modbus_controller)
+        self.status_thread.status_updated.connect(self.on_status_updated)
+        self.status_thread.progress_updated.connect(self.on_progress_updated)
+        self.status_thread.finished_checking.connect(
+            self.on_status_check_finished)
+        self.status_thread.start()
+
+    def on_status_updated(self, status_list):
+        """Обработка обновления статусов"""
+        self.device_statuses = status_list
+        self.status_tab.update_statuses(status_list)
+
+    def on_progress_updated(self, current, total):
+        """Обработка обновления прогресса"""
+        self.status_progress.setMaximum(total)
+        self.status_progress.setValue(current)
+        self.status_progress_label.setText(
+            f"Проверка устройств: {current}/{total}")
+
+    def on_status_check_finished(self):
+        """Обработка завершения проверки статуса"""
+        self.status_check_button.setEnabled(True)
+        self.status_progress.setVisible(False)
+        self.status_progress_label.setVisible(False)
+
+        # Подсчитываем статистику
+        connected_count = sum(
+            1 for status in self.device_statuses if status['connected'])
+        error_count = sum(
+            1 for status in self.device_statuses if status['connected'] and status['error'])
+
+        QMessageBox.information(
+            self,
+            "Проверка завершена",
+            f"Подключено устройств: {connected_count}/66\n"
+            f"Устройств с ошибками: {error_count}"
+        )
 
     def start_system(self):
         """Запуск системы"""
+        if not self.is_connected:
+            QMessageBox.warning(
+                self, "Ошибка", "Сначала подключитесь к устройствам")
+            return
+
         try:
-            # Обновление параметров волны
+            # Обновление параметров
             A = float(self.amplitude_input.text())
             omega = float(self.frequency_input.text())
             Z = float(self.delay_input.text())
@@ -295,44 +541,34 @@ class SignalGenerator(QWidget):
 
     def reset_pistons(self):
         """Возврат всех поршней в нулевое положение"""
-        # Останавливаем систему
+        if not self.is_connected:
+            QMessageBox.warning(
+                self, "Ошибка", "Сначала подключитесь к устройствам")
+            return
+
         self.stop_system()
-
-        # Сбрасываем время
         self.current_time = 0
-
-        # Устанавливаем все углы в 0
         self.set_angles = [0] * 66
 
-        # Отправляем команды на все поршни для установки угла 0
-        if self.modbus_controller.ser and self.modbus_controller.ser.is_open:
-            try:
-                # Отправляем нулевые углы на все поршни
-                zero_angles = [0.0] * 66
-                self.modbus_controller.update_all_pistons(zero_angles)
+        try:
+            zero_angles = [0.0] * 66
+            # Отправляем нулевые углы только на подключенные устройства
+            for i, status in enumerate(self.device_statuses):
+                if status['connected'] and not status['error']:
+                    slave_id = i + 1
+                    self.modbus_controller.send_angle_to_piston(slave_id, 0.0)
 
-                # Читаем реальные углы для обновления графика
-                self.real_angles = self.modbus_controller.update_all_pistons(
-                    zero_angles)
+            QMessageBox.information(self, "Сброс", "Команда сброса отправлена")
 
-                QMessageBox.information(
-                    self, "Сброс", "Все поршни установлены в нулевое положение")
-            except Exception as e:
-                QMessageBox.warning(
-                    self, "Ошибка", f"Ошибка при сбросе поршней: {e}")
-        else:
-            # Если нет подключения, просто обнуляем данные
-            self.real_angles = [0] * 66
-            QMessageBox.information(
-                self, "Сброс", "Углы сброшены (нет подключения к устройствам)")
+        except Exception as e:
+            QMessageBox.warning(self, "Ошибка", f"Ошибка при сбросе: {e}")
 
-        # Обновляем графики
-        self.realtime_tab.update_plots(self.set_angles, self.real_angles)
+        self.plot_tab.update_plot(self.set_angles, self.real_angles)
         self.progress_bar.setValue(0)
 
     def update_system(self):
         """Обновление системы - основной цикл"""
-        if not self.system_running:
+        if not self.system_running or not self.is_connected:
             return
 
         try:
@@ -342,22 +578,34 @@ class SignalGenerator(QWidget):
             )
 
             # Преобразование углов в положительные значения (0-90 градусов)
-            set_angles_positive = [abs(angle) for angle in self.set_angles]
+            set_angles_positive = [max(0, angle) for angle in self.set_angles]
 
-            # Отправка углов на устройства и чтение реальных углов
-            if (self.modbus_controller.ser and
-                    self.modbus_controller.ser.is_open):
-                self.real_angles = self.modbus_controller.update_all_pistons(
-                    set_angles_positive
-                )
+            # Отправка углов только на подключенные устройства
+            real_angles_temp = [None] * 66
+
+            for i, status in enumerate(self.device_statuses):
+                if status['connected'] and not status['error']:
+                    slave_id = i + 1
+                    angle = set_angles_positive[i]
+
+                    # Отправляем угол
+                    success = self.modbus_controller.send_angle_to_piston(
+                        slave_id, angle)
+
+                    if success:
+                        # Читаем реальный угол
+                        real_angle = self.modbus_controller.read_piston_angle(
+                            slave_id)
+                        real_angles_temp[i] = real_angle
+
+            self.real_angles = real_angles_temp
 
             # Обновление прогресс-бара
             active_pistons = sum(1 for angle in self.set_angles if angle != 0)
             self.progress_bar.setValue(active_pistons)
 
             # Обновление графиков
-            self.realtime_tab.update_plots(
-                set_angles_positive, self.real_angles)
+            self.plot_tab.update_plot(set_angles_positive, self.real_angles)
 
             # Увеличение времени
             self.current_time += 0.1  # 100ms interval
@@ -365,26 +613,9 @@ class SignalGenerator(QWidget):
         except Exception as e:
             print(f"System update error: {e}")
 
-    def update_wave_plot(self):
-        """Обновление графика волнового алгоритма"""
-        try:
-            # ОБНОВЛЯЕМ ПАРАМЕТРЫ ПЕРЕД ПОСТРОЕНИЕМ ГРАФИКА!
-            A = float(self.amplitude_input.text())
-            omega = float(self.frequency_input.text())
-            Z = float(self.delay_input.text())
-
-            self.piston_controller.set_wave_parameters(A=A, omega=omega, Z=Z)
-
-            num_pistons = 5  # Показываем первые 5 поршней для наглядности
-            self.wave_tab.update_wave_plot(self.piston_controller, num_pistons)
-
-        except ValueError as e:
-            QMessageBox.warning(self, "Ошибка", f"Некорректные параметры: {e}")
-
     def closeEvent(self, event):
         """Обработка закрытия приложения"""
-        if self.modbus_controller.ser and self.modbus_controller.ser.is_open:
-            self.modbus_controller.disconnect()
+        self.disconnect_devices()
         event.accept()
 
 
